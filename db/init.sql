@@ -3,6 +3,7 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+-- NOBYPASSRLS を付与しており、本番マルチテナント構成ではさらに PostgreSQL RLS（SET LOCAL app.facility_id 等）を併用できる
 CREATE ROLE portal_app WITH LOGIN PASSWORD 'portal_app_demo_pass'
     NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 
@@ -22,7 +23,8 @@ INSERT INTO facilities (facility_id, facility_name, address) VALUES
     (12, '架空旅館 サンプル温泉', '東京都サンプル区架空町2-2'),
     (13, '架空ゲストハウス サンプル港', '東京都サンプル区架空町3-3');
 
--- 層2：パスワードは bcrypt（pgcrypto の crypt()）ハッシュだけを保管する
+-- 層2：パスワードは bcrypt（pgcrypto の crypt()、コスト10）ハッシュだけを保管する
+-- 注意：本番システムでは DB クエリログ等への平文残存を防ぐため、アプリ層で Argon2id / bcrypt ハッシュ化・照合する構成を推奨
 -- 層3：二段階認証は全アカウント必須（アプリ側でも mfa_enabled に関係なくコードを要求する）
 CREATE TABLE facility_users (
     user_id INTEGER PRIMARY KEY,
@@ -36,12 +38,13 @@ CREATE TABLE facility_users (
 );
 
 INSERT INTO facility_users (user_id, facility_id, login_id, password_hash, display_name, role, mfa_enabled, totp_secret) VALUES
-    (1, 11, 'alpha_front', crypt('demo-pass-alpha-front', gen_salt('bf', 8)), 'フロント担当 架空A', 'front', TRUE, 'lab-totp-alpha-front-0001'),
-    (2, 12, 'bravo_admin', crypt('demo-pass-bravo-admin', gen_salt('bf', 8)), '施設管理者 架空B', 'admin', TRUE, 'lab-totp-bravo-admin-0002'),
-    (3, 13, 'charlie_admin', crypt('demo-pass-charlie-admin', gen_salt('bf', 8)), '施設管理者 架空C', 'admin', TRUE, 'lab-totp-charlie-admin-0003');
+    (1, 11, 'alpha_front', crypt('demo-pass-alpha-front', gen_salt('bf', 10)), 'フロント担当 架空A', 'front', TRUE, 'lab-totp-alpha-front-0001'),
+    (2, 12, 'bravo_admin', crypt('demo-pass-bravo-admin', gen_salt('bf', 10)), '施設管理者 架空B', 'admin', TRUE, 'lab-totp-bravo-admin-0002'),
+    (3, 13, 'charlie_admin', crypt('demo-pass-charlie-admin', gen_salt('bf', 10)), '施設管理者 架空C', 'admin', TRUE, 'lab-totp-charlie-admin-0003');
 
+-- セッショントークンも DB には SHA-256 ハッシュのみ保管し、平文トークンの露出を防ぐ
 CREATE TABLE staff_sessions (
-    session_token TEXT PRIMARY KEY,
+    session_token_hash TEXT PRIMARY KEY CHECK (session_token_hash ~ '^[0-9a-f]{64}$'),
     user_id INTEGER NOT NULL REFERENCES facility_users(user_id),
     expires_at TIMESTAMPTZ NOT NULL
 );
@@ -85,7 +88,7 @@ CREATE TABLE access_audit_logs (
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     actor_user_id INTEGER,
     actor_facility_id INTEGER,
-    action TEXT NOT NULL CHECK (action IN ('login', 'reservation_export', 'login_events_view')),
+    action TEXT NOT NULL CHECK (action IN ('login', 'logout', 'me', 'reservation_export', 'login_events_view')),
     target_ref TEXT NOT NULL CHECK (char_length(target_ref) BETWEEN 1 AND 80),
     decision TEXT NOT NULL CHECK (decision IN (
         'allowed', 'denied_unauthenticated', 'denied_forbidden',
@@ -98,7 +101,7 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 
 GRANT SELECT ON facilities, reservations TO portal_app;
 GRANT SELECT (user_id, facility_id, login_id, password_hash, display_name, role, mfa_enabled, totp_secret) ON facility_users TO portal_app;
-GRANT SELECT, INSERT ON staff_sessions TO portal_app;
+GRANT SELECT, INSERT, DELETE ON staff_sessions TO portal_app;
 GRANT SELECT (event_id, facility_id, login_id, result, occurred_at), INSERT (facility_id, login_id, result) ON login_events TO portal_app;
 GRANT USAGE ON SEQUENCE login_events_event_id_seq TO portal_app;
 GRANT INSERT (actor_user_id, actor_facility_id, action, target_ref, decision, row_count) ON access_audit_logs TO portal_app;

@@ -10,7 +10,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 # 各層の検査で共通に使う HTTP・ワンタイムコードの小道具（ホストの python3 で動く。ラボ内の架空アカウント専用）
 cat > "$TMP_DIR/labkit.py" <<'PY'
-import hashlib, hmac, json, time, urllib.error, urllib.request
+import hashlib, hmac, json, pathlib, time, urllib.error, urllib.request
+
+RESP_LOG = pathlib.Path(__file__).with_name("api_responses.log")
 
 def _code(secret, counter):
     mac = hmac.new(secret.encode("utf-8"), counter.to_bytes(8, "big"), hashlib.sha1).digest()
@@ -37,9 +39,12 @@ def call(base, method, path, token=None, body=None):
         req.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status, dict(r.headers), r.read().decode("utf-8")
+            status, headers, text = r.status, dict(r.headers), r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read().decode("utf-8")
+        status, headers, text = e.code, dict(e.headers), e.read().decode("utf-8")
+    with RESP_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{method} {path} -> {status} {text}\n")
+    return status, headers, text
 
 def as_json(text):
     try:
@@ -48,7 +53,7 @@ def as_json(text):
         return None
 PY
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) and checking network isolation ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
@@ -62,6 +67,12 @@ if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: jusnity-stay-channel-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
   exit 1
 fi
+
+if docker compose exec -T gateway getent hosts db >/dev/null 2>&1; then
+  echo "FAIL: gateway container can resolve db (frontend/backend network not isolated)" >&2
+  exit 1
+fi
+echo "PASS [0]: service ready (hardened-solution) and gateway cannot resolve db."
 
 start_max_id="$(docker compose exec -T db psql -U postgres -d demo_stay -t -A -c "SELECT coalesce(max(log_id), 0) FROM access_audit_logs;")"
 if ! [[ "$start_max_id" =~ ^[0-9]+$ ]]; then
@@ -129,6 +140,9 @@ for label, token in (("no token", None), ("invalid token", "invalid-session-prob
 st, _, body = call(base, "GET", "/api/facility/login-events")
 if st != 401:
     sys.exit(f"FAIL: unauthenticated login-events expected 401, got {st}")
+st, _, body = call(base, "GET", "/api/me", "invalid-session-probe")
+if st != 401 or as_json(body) != {"detail": "authentication_required"}:
+    sys.exit(f"FAIL: unauthenticated /api/me expected 401, got {st} {body[:200]}")
 print("PASS [1]: own export (2 guests, no-store) OK; facilities 12/13/999 -> 403; login events own-facility only; unauthenticated -> 401.")
 PY
 
@@ -156,49 +170,67 @@ import pathlib, sys
 tmp = pathlib.Path(sys.argv[1])
 dump = (tmp / "dump.sql").read_text(encoding="utf-8")
 logs = (tmp / "api.log").read_text(encoding="utf-8", errors="replace")
+resps = (tmp / "api_responses.log").read_text(encoding="utf-8", errors="replace")
+tok_a = (tmp / "tok_a").read_text(encoding="utf-8").strip()
 if "COPY public.facility_users" not in dump or "COPY public.login_events" not in dump:
     sys.exit("FAIL: pg_dump output is incomplete (cannot judge)")
 secrets_ = ["demo-pass-alpha-front", "demo-pass-bravo-admin", "demo-pass-charlie-admin", "demo-pass-bravo-admln", "probe-wrong-pass-7781"]
-for name, text in (("database rows", dump), ("api container logs", logs)):
+for name, text in (("database rows", dump), ("api container logs", logs), ("api responses", resps)):
     found = [s for s in secrets_ if s in text]
     if found:
         sys.exit(f"FAIL: plaintext password(s) found in {name}: {found}")
+if tok_a in dump:
+    sys.exit("FAIL: plaintext session token found in staff_sessions DB dump")
 if (tmp / "hash_count.txt").read_text().strip() != "3":
     sys.exit(f"FAIL: expected 3 bcrypt password hashes, got {(tmp / 'hash_count.txt').read_text().strip()}")
 if (tmp / "extra_cols.txt").read_text().strip() != "0":
     sys.exit("FAIL: login_events still has columns beyond who/when/result (request body column?)")
-print("PASS [2]: no plaintext/probe password in pg_dump or api logs; 3 bcrypt hashes; login_events keeps who/when/result only.")
+print("PASS [2]: no plaintext/probe password in pg_dump, api logs or API responses; session tokens hashed; 3 bcrypt hashes; login_events keeps who/when/result only.")
 PY
 
-echo "=== [3] Layer 3 (two-step verification): password alone or a wrong code cannot log in; a valid code can ==="
+echo "=== [3] Layer 3 (two-step verification): password alone or a wrong code cannot log in (bravo_admin & charlie_admin); valid code & logout work ==="
 python3 - "$TMP_DIR" "$BASE_URL" <<'PY'
 import pathlib, sys
 tmp, base = sys.argv[1], sys.argv[2]
 sys.path.insert(0, tmp)
 from labkit import call, totp, wrong_otp, as_json
 
-seed = "lab-totp-bravo-admin-0002"
-for label, extra in (("password only", {}), ("wrong code", {"otp": wrong_otp(seed)})):
-    st, _, body = call(base, "POST", "/api/login", body={"login_id": "bravo_admin", "password": "demo-pass-bravo-admin", **extra})
-    if st != 401 or as_json(body) != {"detail": "mfa_required"} or "session_token" in body:
-        sys.exit(f"FAIL: bravo_admin {label} expected 401 mfa_required, got {st} {body[:200]}")
+accounts = [
+    ("bravo_admin", "demo-pass-bravo-admin", "lab-totp-bravo-admin-0002", 12, 2, "佐藤 花子", "tok_b"),
+    ("charlie_admin", "demo-pass-charlie-admin", "lab-totp-charlie-admin-0003", 13, 1, "高橋 美咲", "tok_c"),
+]
+for login_id, password, seed, fid, expected_count, expected_guest, tok_file in accounts:
+    for label, extra in (("password only", {}), ("wrong code", {"otp": wrong_otp(seed)})):
+        st, _, body = call(base, "POST", "/api/login", body={"login_id": login_id, "password": password, **extra})
+        if st != 401 or as_json(body) != {"detail": "invalid_credentials"} or "session_token" in body:
+            sys.exit(f"FAIL: {login_id} {label} expected unified 401 invalid_credentials, got {st} {body[:200]}")
 
-st, _, body = call(base, "POST", "/api/login", body={"login_id": "bravo_admin", "password": "demo-pass-bravo-admin", "otp": totp(seed)})
-d = as_json(body) or {}
-if st != 200 or not d.get("session_token"):
-    sys.exit(f"FAIL: bravo_admin with valid code expected 200, got {st} {body[:200]}")
-tok_b = d["session_token"]
-st, _, body = call(base, "GET", "/api/me", tok_b)
-if st != 200 or (as_json(body) or {}).get("login_id") != "bravo_admin":
-    sys.exit(f"FAIL: session after valid two-step login unusable: {st}")
-st, _, body = call(base, "GET", "/api/reservations/export?facility_id=12", tok_b)
-if st != 200 or (as_json(body) or {}).get("count") != 2 or "佐藤 花子" not in body:
-    sys.exit(f"FAIL: bravo_admin own-facility export broken: {st}")
+    st, _, body = call(base, "POST", "/api/login", body={"login_id": login_id, "password": password, "otp": totp(seed)})
+    d = as_json(body) or {}
+    if st != 200 or not d.get("session_token"):
+        sys.exit(f"FAIL: {login_id} with valid code expected 200, got {st} {body[:200]}")
+    tok = d["session_token"]
+    pathlib.Path(tmp, tok_file).write_text(tok, encoding="utf-8")
+    st, _, body = call(base, "GET", "/api/me", tok)
+    if st != 200 or (as_json(body) or {}).get("login_id") != login_id:
+        sys.exit(f"FAIL: {login_id} session after valid two-step login unusable: {st}")
+    st, _, body = call(base, "GET", f"/api/reservations/export?facility_id={fid}", tok)
+    if st != 200 or (as_json(body) or {}).get("count") != expected_count or expected_guest not in body:
+        sys.exit(f"FAIL: {login_id} own-facility export broken: {st} {body[:200]}")
+
+tok_c = pathlib.Path(tmp, "tok_c").read_text(encoding="utf-8")
+st, _, body = call(base, "POST", "/api/logout", tok_c)
+if st != 200 or (as_json(body) or {}).get("status") != "logged_out":
+    sys.exit(f"FAIL: logout for charlie_admin expected 200 logged_out, got {st} {body[:200]}")
+st, _, body = call(base, "GET", "/api/me", tok_c)
+if st != 401 or as_json(body) != {"detail": "authentication_required"}:
+    sys.exit(f"FAIL: revoked session for charlie_admin should return 401, got {st} {body[:200]}")
+
 tok_a = pathlib.Path(tmp, "tok_a").read_text(encoding="utf-8")
 st, _, body = call(base, "GET", "/api/me", tok_a)
 if st != 200 or (as_json(body) or {}).get("login_id") != "alpha_front":
     sys.exit(f"FAIL: alpha_front session unusable: {st}")
-print("PASS [3]: password-only and wrong-code logins -> 401 mfa_required; valid code -> working session and own export.")
+print("PASS [3]: bravo_admin & charlie_admin password-only/wrong-code -> unified 401; valid code -> working session & own export; logout revokes session.")
 PY
 
 echo "=== [4] Layer 4 (monitoring): exact 1-to-1 audit rows, no personal data or passwords, append-only for the app role ==="
@@ -213,7 +245,7 @@ tmp = pathlib.Path(sys.argv[1])
 raw = (tmp / "new_audits.json").read_text(encoding="utf-8").strip()
 rows = json.loads(raw or "[]")
 n_events = int((tmp / "events_count").read_text(encoding="utf-8"))
-L, E, V = "login", "reservation_export", "login_events_view"
+L, LO, M, E, V = "login", "logout", "me", "reservation_export", "login_events_view"
 expected = [
     (1, 11, L, "login_id:alpha_front", "allowed", 0),
     (1, 11, E, "facility:11", "allowed", 2),
@@ -225,24 +257,36 @@ expected = [
     (None, None, E, "facility:11", "denied_unauthenticated", 0),
     (None, None, E, "facility:12", "denied_unauthenticated", 0),
     (None, None, V, "facility:unspecified", "denied_unauthenticated", 0),
+    (None, None, M, "session:invalid", "denied_unauthenticated", 0),
     (None, None, L, "login_id:alpha_front", "denied_invalid_credentials", 0),
     (None, None, L, "login_id:nobody_probe", "denied_invalid_credentials", 0),
     (2, 12, L, "login_id:bravo_admin", "denied_mfa_required", 0),
     (2, 12, L, "login_id:bravo_admin", "denied_mfa_invalid", 0),
     (2, 12, L, "login_id:bravo_admin", "allowed", 0),
     (2, 12, E, "facility:12", "allowed", 2),
+    (3, 13, L, "login_id:charlie_admin", "denied_mfa_required", 0),
+    (3, 13, L, "login_id:charlie_admin", "denied_mfa_invalid", 0),
+    (3, 13, L, "login_id:charlie_admin", "allowed", 0),
+    (3, 13, E, "facility:13", "allowed", 1),
+    (3, 13, LO, "user:3", "allowed", 0),
+    (None, None, M, "session:invalid", "denied_unauthenticated", 0),
 ]
 actual = [(r["actor_user_id"], r["actor_facility_id"], r["action"], r["target_ref"], r["decision"], r["row_count"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: audit rows mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
-for s in ("山田 太郎", "佐藤 花子", "090-0000-", "@example.invalid", "demo-pass-", "probe-wrong-pass", "lab-totp-"):
+tokens = [pathlib.Path(tmp, f).read_text(encoding="utf-8").strip() for f in ("tok_a", "tok_b", "tok_c")]
+for s in ("山田 太郎", "佐藤 花子", "高橋 美咲", "090-0000-", "@example.invalid", "demo-pass-", "probe-wrong-pass", "lab-totp-", *tokens):
     if s in raw:
         sys.exit(f"FAIL: sensitive value '{s}' found in access_audit_logs")
 dump = (tmp / "dump_final.sql").read_text(encoding="utf-8")
+resps = (tmp / "api_responses.log").read_text(encoding="utf-8", errors="replace")
 for s in ("demo-pass-alpha-front", "demo-pass-bravo-admin", "demo-pass-charlie-admin", "probe-wrong-pass-7781"):
-    if s in dump:
-        sys.exit(f"FAIL: plaintext password '{s}' appeared in DB after the run")
-print(f"PASS [4a]: all {len(actual)} requests of this run matched 1-to-1 in access_audit_logs without personal data or passwords.")
+    if s in dump or s in resps:
+        sys.exit(f"FAIL: plaintext password '{s}' appeared in DB or API responses after the run")
+for t in tokens:
+    if t in dump:
+        sys.exit("FAIL: plaintext session token appeared in DB dump")
+print(f"PASS [4a]: all {len(actual)} requests of this run matched 1-to-1 in access_audit_logs without personal data, passwords or tokens.")
 PY
 
 docker compose exec -T api python3 - <<'PY'
